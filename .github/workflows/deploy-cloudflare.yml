@@ -1,0 +1,109 @@
+# Build in Actions, deploy to Cloudflare Pages (site + asset site).
+# Needs secret CLOUDFLARE_API_TOKEN (Pages: Edit) and variable CLOUDFLARE_ACCOUNT_ID.
+name: Deploy to Cloudflare Pages
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'claude/**']
+    paths-ignore: ['**.md', 'docs/**', 'tests/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cloudflare
+  cancel-in-progress: false
+
+env:
+  PAGES_SITE_PROJECT: posewear
+  PAGES_ASSET_PROJECT: posewear-assets
+  POSEWEAR_SITE: https://posewear-uap.pages.dev
+  POSEWEAR_ASSET_HOST: https://posewear-assets-8zt.pages.dev
+  POSEWEAR_RAW: ${{ github.workspace }}/assets-raw
+  DEPTH_CACHE: ${{ github.workspace }}/assets-raw/depth-mirror
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install build tools
+        run: |
+          python3 -m pip install Pillow
+          npm install -g wrangler@4
+
+      - name: Restore raw assets
+        id: raw-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: assets-raw
+          key: assets-raw-v1-${{ github.run_id }}
+          restore-keys: assets-raw-v1-
+
+      - name: Fetch raw assets
+        run: python3 scripts/fetch-assets.py
+
+      - name: Build (core libraries; extension archives are private)
+        run: python3 build.py --allow-partial
+
+      - name: Mirror depth images to asset site
+        run: python3 scripts/mirror-depth.py "$DEPTH_CACHE" dist-assets
+
+      - name: Save raw assets
+        if: always() && steps.raw-cache.outputs.cache-matched-key != format('assets-raw-v1-{0}', github.run_id)
+        uses: actions/cache/save@v4
+        with:
+          path: assets-raw
+          key: assets-raw-v1-${{ github.run_id }}
+
+      - name: Check Pages limits and CSP
+        run: |
+          if [ -f dist/.posewear-partial ]; then
+            echo "::notice::Partial build, missing: $(tr '\n' ' ' < dist/.posewear-partial)"
+            rm dist/.posewear-partial
+          fi
+          for d in dist dist-assets; do
+            n=$(find "$d" -type f | wc -l); echo "$d: $n files, $(du -sh "$d" | cut -f1)"
+            [ "$n" -lt 20000 ] || { echo "::error::$d has $n files (Pages limit 20000)"; exit 1; }
+            big=$(find "$d" -type f -size +25M | head -5)
+            [ -z "$big" ] || { echo "::error::files over 25 MiB in $d: $big"; exit 1; }
+          done
+          POSEWEAR_OPTIONAL_CATALOGS=expressions,hair,dynasties,scenes,lights,props,furniture python3 tests/check_csp.py dist
+
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::warning::CLOUDFLARE_API_TOKEN is not set; built but not deployed."
+            exit 0
+          fi
+          (cd dist-assets && wrangler pages deploy . --project-name "$PAGES_ASSET_PROJECT" --branch main --commit-dirty=true)
+          (cd dist && wrangler pages deploy . --project-name "$PAGES_SITE_PROJECT" --branch main --commit-dirty=true)
+
+      - name: Smoke test
+        if: env.HAS_CF_TOKEN == 'true'
+        run: |
+          sleep 20
+          curl -fsS -o /dev/null -w "site %{http_code}\n" "$POSEWEAR_SITE/"
+          curl -fsS -o /dev/null -w "asset %{http_code}\n" "$POSEWEAR_ASSET_HOST/$(cd dist-assets && find p/t -type f | head -1)"
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X OPTIONS -H "Origin: $POSEWEAR_SITE" "$POSEWEAR_SITE/api/proxy")
+          echo "proxy OPTIONS $code"; [ "$code" = 204 ]
