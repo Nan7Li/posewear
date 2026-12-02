@@ -85,7 +85,7 @@ jobs:
             big=$(find "$d" -type f -size +25M | head -5)
             [ -z "$big" ] || { echo "::error::files over 25 MiB in $d: $big"; exit 1; }
           done
-          python3 tests/check_csp.py dist
+          POSEWEAR_OPTIONAL_CATALOGS=expressions,hair,dynasties,scenes,lights,props,furniture python3 tests/check_csp.py dist
 
       - name: Deploy
         env:

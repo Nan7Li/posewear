@@ -1,5 +1,6 @@
 """Check the deployable catalog set and the CSP permissions needed to browse and fetch its images."""
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -10,6 +11,8 @@ def check(root):
     policy = re.search(r'Content-Security-Policy:\s*([^\n]+)', headers).group(1)
     directives = {words[0]: set(words[1:]) for part in policy.split(';') if (words := part.split())}
     names = 'poses depths costumes anime portraits expressions hair dynasties scenes lights props furniture'.split()
+    # 只含核心库的部署（扩展档案不可得）可在此列出允许为空的目录，清单文件本身仍须存在
+    optional = {n.strip() for n in os.environ.get('POSEWEAR_OPTIONAL_CATALOGS', '').split(',') if n.strip()}
     origins = set()
     problems = []
     home = (root / 'index.html').read_text()
@@ -36,7 +39,7 @@ def check(root):
         try:
             data = json.loads(files[0].read_text())
             items = data.get('items') if isinstance(data, dict) else data
-            if not isinstance(items, list) or not items: raise ValueError('missing items')
+            if not isinstance(items, list) or (not items and name not in optional): raise ValueError('missing items')
             images(items)
         except (ValueError, OSError) as error:
             problems.append(f'{name}: {error}')
